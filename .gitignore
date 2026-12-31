@@ -1,0 +1,6 @@
+.DS_Store
+dist/
+RELEASE_NOTES.md
+
+# Animoria cache & staged cleanup
+.animoria/

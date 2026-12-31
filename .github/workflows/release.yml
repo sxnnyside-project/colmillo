@@ -1,0 +1,80 @@
+name: Release
+
+# A release is a SemVer tag on a commit of `main`. Stable: vX.Y.Z. Beta (optional): vX.Y.Z-beta.N.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Package and publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Tag matches the changelog, the README and the fonts, and is on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] \
+            || { echo "::error::tag is not vX.Y.Z or vX.Y.Z-beta.N: $TAG"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          grep -qF "## [$version]" CHANGELOG.md \
+            || { echo "::error::CHANGELOG.md has no entry for $version"; exit 1; }
+          grep -qF "badge/version-${version//-/--}-blue" README.md \
+            || { echo "::error::the README version badge is not $version"; exit 1; }
+          # head.fontRevision of both desktop files must be the major.minor of the tag.
+          python3 - "${version%.*}" Colmillo.otf Colmillo.ttf <<'PY'
+          import struct, sys
+          want = float(sys.argv[1])
+          for path in sys.argv[2:]:
+              data = open(path, "rb").read()
+              for i in range(struct.unpack(">H", data[4:6])[0]):
+                  tag, _, offset, _ = struct.unpack(">4sIII", data[12 + 16 * i:28 + 16 * i])
+                  if tag == b"head":
+                      got = struct.unpack(">i", data[offset + 4:offset + 8])[0] / 65536
+                      assert abs(got - want) < 0.001, f"{path} is {got}, the tag says {want}"
+          PY
+
+      - name: Zip and checksum
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          zip -X "dist/colmillo-${TAG#v}.zip" Colmillo.otf Colmillo.ttf Colmillo.woff2 OFL.txt README.md specimen.png
+          (cd dist && sha256sum -- * > SHA256SUMS)
+
+      - name: Install git-cliff
+        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        with:
+          tool: git-cliff@2.14.2
+
+      - name: Release notes
+        run: |
+          set -euo pipefail
+          git-cliff --latest --output RELEASE_NOTES.md
+          [ -s RELEASE_NOTES.md ] || { echo "::error::empty release notes, use Conventional Commits"; exit 1; }
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        with:
+          files: dist/*
+          body_path: RELEASE_NOTES.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
